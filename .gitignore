@@ -1,0 +1,14 @@
+# secrets
+.mcp.json
+kaggle.json
+access_token
+*.pem
+.env
+# model artifacts (shipped via Kaggle dataset / Docker image, not git)
+*.pt
+*.pth
+app/model/
+out/
+__pycache__/
+*.pyc
+.venv/
