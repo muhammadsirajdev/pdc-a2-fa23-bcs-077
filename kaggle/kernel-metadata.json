@@ -1,0 +1,19 @@
+{
+  "id": "sirajkazim/fa23-bcs-077-train",
+  "title": "fa23-bcs-077-train",
+  "code_file": "train.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "dansbecker/food-101",
+    "sirajkazim/fa23-bcs-077-batches",
+    "sirajkazim/fa23-bcs-077-checkpoint"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

@@ -1,0 +1,9 @@
+.git
+*.txt
+!app/requirements.txt
+data/
+kaggle/
+jenkins/
+out/
+**/__pycache__
+.build/
