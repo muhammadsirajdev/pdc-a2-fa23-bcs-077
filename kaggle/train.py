@@ -376,6 +376,24 @@ def main():
     log("metrics.json:", json.dumps(metrics))
     log(f"total kernel time {(time.time() - t_start) / 60:.1f} min")
 
+    # Speedup measurement, first run only. It runs AFTER model.pt/metrics.json are written, so it is not part of
+    # train_minutes and cannot lose the model if it fails. Same data, batch size and cache as the 2-GPU run.
+    if ckpt is None and n_gpu > 1:
+        try:
+            r1 = launch(1, dict(base, init=None, train_items=to_items(train_ids), epochs=1, lr=LR_FIRST,
+                                evaluate=False, save=False), "bench1")
+            t1, tn = r1["epoch_seconds"][0], r["epoch_seconds"][0]   # epoch 1 vs epoch 1 (both include warm-up)
+            s = t1 / tn
+            bench = {"1_gpu_epoch_seconds": round(t1, 1), f"{n_gpu}_gpu_epoch_seconds": round(tn, 1),
+                     f"{n_gpu}_gpu_steady_epoch_seconds": round(min(r["epoch_seconds"][1:] or [tn]), 1),
+                     "speedup": round(s, 3), "efficiency": round(s / n_gpu, 3),
+                     "karp_flatt": round((1 / s - 1 / n_gpu) / (1 - 1 / n_gpu), 3), "images": len(train_ids)}
+            json.dump(bench, open(OUT / "bench.json", "w"), indent=2)
+            log(f"BENCH 1 GPU epoch = {t1:.1f}s, {n_gpu} GPU epoch = {tn:.1f}s -> speedup S={s:.3f} "
+                f"efficiency E={s / n_gpu:.3f} Karp-Flatt e={bench['karp_flatt']:.3f}")
+        except Exception as e:                       # never fail the training run because of the benchmark
+            log(f"BENCH skipped: {e!r}")
+
 
 if __name__ == "__main__":
     if "--ddp-worker" in sys.argv:                 # started by torchrun, one process per GPU
