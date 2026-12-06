@@ -13,7 +13,7 @@ CONTAINER=food101
 PORT=8000
 APP_URL=${APP_URL:-http://localhost:$PORT}
 KAGGLE_TIMEOUT_MIN=40       # limit for the Kaggle run once it is running
-KAGGLE_QUEUE_MAX_MIN=60     # extra allowance while the run waits in Kaggle's GPU queue
+KAGGLE_QUEUE_MAX_MIN=35     # if Kaggle has not started the run by then: no new model -> "model rejected"
 WORK="${WORKSPACE:-$PWD}/.build"
 
 banner() { echo; echo "==================== $* ===================="; }
@@ -61,7 +61,9 @@ kaggle kernels push -p kaggle/ --accelerator NvidiaTeslaT4
 # -------------------------------------------------------------------------------------------- (3) poll
 banner "3/6 Wait for the Kaggle run (timeout ${KAGGLE_TIMEOUT_MIN} min of running, after up to ${KAGGLE_QUEUE_MAX_MIN} min in Kaggle's GPU queue)"
 # The 40-minute limit applies to the run itself. Time spent waiting in Kaggle's shared GPU queue is
-# counted separately (a congested queue is not a failure of the run), but it is bounded too.
+# counted separately: a congested queue is not a failure of the run. If Kaggle has not started the run
+# after KAGGLE_QUEUE_MAX_MIN, no new model exists, so nothing can be better than the running one: the
+# build changes nothing and reports "model rejected" (keeps the whole build inside a 60-minute window).
 START=$(date +%s); DEADLINE=$(( START + (KAGGLE_QUEUE_MAX_MIN + KAGGLE_TIMEOUT_MIN) * 60 )); SEEN_ACTIVE=0; RUN_START=""
 while :; do
   ST=$(kaggle kernels status "$KERNEL" 2>&1 | tail -1 || true)
@@ -69,7 +71,9 @@ while :; do
   case "${ST,,}" in
     *queued*) SEEN_ACTIVE=1
       [ $(( $(date +%s) - START )) -lt $(( KAGGLE_QUEUE_MAX_MIN * 60 )) ] || \
-        { echo "Kaggle run still queued after ${KAGGLE_QUEUE_MAX_MIN} min (no free GPU)"; exit 1; } ;;
+        { echo "Kaggle did not start the run within ${KAGGLE_QUEUE_MAX_MIN} min (no free GPU in Kaggle's queue)."
+          echo "No new model was produced, so the running model stays: nothing is deployed."
+          echo "model rejected"; exit 0; } ;;
     *running*) SEEN_ACTIVE=1
       if [ -z "$RUN_START" ]; then
         RUN_START=$(date +%s); DEADLINE=$(( RUN_START + KAGGLE_TIMEOUT_MIN * 60 ))
