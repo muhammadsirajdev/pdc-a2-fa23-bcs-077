@@ -12,7 +12,8 @@ IMAGE=sirajkazim/fa23-bcs-077-food101
 CONTAINER=food101
 PORT=8000
 APP_URL=${APP_URL:-http://localhost:$PORT}
-KAGGLE_TIMEOUT_MIN=40
+KAGGLE_TIMEOUT_MIN=40       # limit for the Kaggle run once it is running
+KAGGLE_QUEUE_MAX_MIN=60     # extra allowance while the run waits in Kaggle's GPU queue
 WORK="${WORKSPACE:-$PWD}/.build"
 
 banner() { echo; echo "==================== $* ===================="; }
@@ -58,13 +59,22 @@ banner "2/6 Start retraining on Kaggle (GPU T4 x2)"
 kaggle kernels push -p kaggle/ --accelerator NvidiaTeslaT4
 
 # -------------------------------------------------------------------------------------------- (3) poll
-banner "3/6 Wait for the Kaggle run (timeout ${KAGGLE_TIMEOUT_MIN} min)"
-START=$(date +%s); DEADLINE=$(( START + KAGGLE_TIMEOUT_MIN * 60 )); SEEN_ACTIVE=0
+banner "3/6 Wait for the Kaggle run (timeout ${KAGGLE_TIMEOUT_MIN} min of running, after up to ${KAGGLE_QUEUE_MAX_MIN} min in Kaggle's GPU queue)"
+# The 40-minute limit applies to the run itself. Time spent waiting in Kaggle's shared GPU queue is
+# counted separately (a congested queue is not a failure of the run), but it is bounded too.
+START=$(date +%s); DEADLINE=$(( START + (KAGGLE_QUEUE_MAX_MIN + KAGGLE_TIMEOUT_MIN) * 60 )); SEEN_ACTIVE=0; RUN_START=""
 while :; do
   ST=$(kaggle kernels status "$KERNEL" 2>&1 | tail -1 || true)
   echo "  $(date +%T) [$(( ($(date +%s) - START) / 60 )) min] $ST"
   case "${ST,,}" in
-    *queued*|*running*) SEEN_ACTIVE=1 ;;
+    *queued*) SEEN_ACTIVE=1
+      [ $(( $(date +%s) - START )) -lt $(( KAGGLE_QUEUE_MAX_MIN * 60 )) ] || \
+        { echo "Kaggle run still queued after ${KAGGLE_QUEUE_MAX_MIN} min (no free GPU)"; exit 1; } ;;
+    *running*) SEEN_ACTIVE=1
+      if [ -z "$RUN_START" ]; then
+        RUN_START=$(date +%s); DEADLINE=$(( RUN_START + KAGGLE_TIMEOUT_MIN * 60 ))
+        echo "  Kaggle run started after $(( (RUN_START - START) / 60 )) min in the queue; ${KAGGLE_TIMEOUT_MIN}-min timeout starts now"
+      fi ;;
     *complete*) if [ $SEEN_ACTIVE = 1 ] || [ $(( $(date +%s) - START )) -gt 120 ]; then break; fi ;;
     *error*|*cancel*)
       echo "Kaggle run failed -- last lines of the kernel log:"
@@ -75,7 +85,7 @@ while :; do
   [ "$(date +%s)" -lt "$DEADLINE" ] || { echo "Kaggle run did not finish in ${KAGGLE_TIMEOUT_MIN} min"; exit 1; }
   sleep 30
 done
-echo "Kaggle run finished in $(( ($(date +%s) - START) / 60 )) min"
+echo "Kaggle run finished: $(( ($(date +%s) - ${RUN_START:-$START}) / 60 )) min running, $(( ($(date +%s) - START) / 60 )) min in total"
 
 # -------------------------------------------------------------------------------------------- (4) download
 banner "4/6 Download model.pt and metrics.json"
