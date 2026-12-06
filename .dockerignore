@@ -7,3 +7,4 @@ jenkins/
 out/
 **/__pycache__
 .build/
+tools/

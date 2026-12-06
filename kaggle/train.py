@@ -5,15 +5,18 @@ Two cases (decided automatically from the checkpoint dataset):
   * retrain   : model.pt exists  -> load it, EPOCHS_RETRAIN epochs on (new batch rows + 30,000 random train.txt)
 Always: evaluate top-1 on the full test.txt, write /kaggle/working/model.pt and metrics.json.
 
-Parallelism: one process per GPU (fork), NCCL all-reduce of gradients (DDP), DistributedSampler shards
-the data, evaluation is sharded across ranks and the correct/total counts are all-reduced.
+Parallelism: torchrun starts one process per GPU, NCCL all-reduce of gradients (DDP), DistributedSampler
+shards the data, evaluation is sharded across ranks and the correct/total counts are all-reduced.
+The parent process (the Kaggle notebook kernel) only prepares data and relays the workers' log.
 """
-import csv, glob, hashlib, json, math, os, random, socket, subprocess, sys, time
+import csv, glob, hashlib, io, json, math, os, random, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import numpy as np
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 import torchvision
 from PIL import Image
@@ -72,6 +75,38 @@ def find_inputs():
 
 
 # ------------------------------------------------------------------ data
+# Reading Food-101 from the Kaggle dataset mount is latency-bound (~13 img/s per thread) but scales with threads
+# (~1,700 img/s with 128 threads). So the parent process reads every JPEG it needs ONCE, in parallel, into a single
+# shared byte buffer before forking the GPU workers; the workers (and their DataLoader workers) share it copy-on-write.
+CACHE = {"buf": None, "off": None, "idx": {}}
+
+
+def ensure_cache(ids, images_dir, threads=128):
+    todo = sorted(set(ids) - CACHE["idx"].keys())
+    if not todo:
+        return
+    t0 = time.time()
+    def rd(i):
+        with open(images_dir / f"{i}.jpg", "rb") as f:
+            return f.read()
+    with ThreadPoolExecutor(threads) as ex:
+        blobs = list(ex.map(rd, todo, chunksize=64))
+    old = [] if CACHE["buf"] is None else [CACHE["buf"]]
+    base = 0 if CACHE["buf"] is None else len(CACHE["buf"])
+    sizes = np.fromiter((len(b) for b in blobs), dtype=np.int64, count=len(blobs))
+    starts = base + np.concatenate([[0], np.cumsum(sizes)[:-1]])
+    CACHE["buf"] = np.frombuffer(b"".join([*(x.tobytes() for x in old), *blobs]), dtype=np.uint8)
+    del blobs
+    n0 = 0 if CACHE["off"] is None else len(CACHE["off"])
+    new_off = np.stack([starts, starts + sizes], 1)
+    CACHE["off"] = new_off if CACHE["off"] is None else np.concatenate([CACHE["off"], new_off])
+    for k, i in enumerate(todo):
+        CACHE["idx"][i] = n0 + k
+    dt = time.time() - t0
+    log(f"cached {len(todo)} images ({sizes.sum() / 1e9:.2f} GB) in {dt:.0f}s = {len(todo) / dt:.0f} img/s "
+        f"[{threads} reader threads]; cache now {len(CACHE['idx'])} images")
+
+
 class Food(Dataset):
     def __init__(self, items, images_dir, tf, draft):
         self.items, self.dir, self.tf, self.draft = items, images_dir, tf, draft
@@ -81,7 +116,12 @@ class Food(Dataset):
 
     def __getitem__(self, i):
         image_id, y = self.items[i]
-        im = Image.open(self.dir / f"{image_id}.jpg")
+        k = CACHE["idx"].get(image_id)
+        if k is None:
+            im = Image.open(self.dir / f"{image_id}.jpg")
+        else:
+            a, b = CACHE["off"][k]
+            im = Image.open(io.BytesIO(CACHE["buf"][a:b].tobytes()))
         if self.draft:                 # fast JPEG decode at reduced scale (training only)
             im.draft("RGB", (320, 320))
         return self.tf(im.convert("RGB")), y
@@ -90,7 +130,6 @@ class Food(Dataset):
 TRAIN_TF = transforms.Compose([
     transforms.RandomResizedCrop(224, scale=(0.35, 1.0)),
     transforms.RandomHorizontalFlip(),
-    transforms.ColorJitter(0.2, 0.2, 0.2),
     transforms.ToTensor(),
     transforms.Normalize(MEAN, STD),
 ])
@@ -112,9 +151,9 @@ def build_model(num_classes, pretrained):
 
 
 # ------------------------------------------------------------------ one DDP process per GPU
-def worker(rank, world, job, result_path):
-    os.environ["RANK"], os.environ["LOCAL_RANK"], os.environ["WORLD_SIZE"] = str(rank), str(rank), str(world)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+def worker(job, result_path):
+    rank, world = int(os.environ["LOCAL_RANK"]), int(os.environ["WORLD_SIZE"])   # set by torchrun
+    dist.init_process_group("nccl")
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     torch.manual_seed(job["seed"] + rank)
@@ -192,15 +231,60 @@ def worker(rank, world, job, result_path):
     dist.destroy_process_group()
 
 
+CACHE_FILE, TMP = Path("/tmp/fa23_cache.bin"), Path("/tmp")
+
+
+def script_path():
+    """This file on disk (Kaggle runs scripts from /kaggle/src/script.py, through a notebook kernel)."""
+    for p in (globals().get("__file__"), "/kaggle/src/script.py", *glob.glob("/kaggle/src/*.py")):
+        if p and os.path.isfile(p) and "def worker(job, result_path)" in open(p, encoding="utf-8").read():
+            return p
+    import inspect, linecache                       # notebook cell: recover the source from linecache
+    src = "".join(linecache.getlines(inspect.getsourcefile(worker)))
+    if "def worker(job, result_path)" in src:
+        p = "/tmp/fa23_train_script.py"
+        open(p, "w", encoding="utf-8").write(src)
+        return p
+    raise RuntimeError("cannot locate the training script on disk")
+
+
+def dump_cache():
+    if CACHE.get("dumped") == len(CACHE["idx"]):
+        return
+    CACHE["buf"].tofile(CACHE_FILE)
+    np.save(TMP / "fa23_cache_off.npy", CACHE["off"])
+    ids = [None] * len(CACHE["idx"])
+    for i, k in CACHE["idx"].items():
+        ids[k] = i
+    json.dump(ids, open(TMP / "fa23_cache_ids.json", "w"))
+    CACHE["dumped"] = len(ids)
+
+
+def load_cache():
+    CACHE["buf"] = np.memmap(CACHE_FILE, dtype=np.uint8, mode="r")       # shared page cache, no copy per rank
+    CACHE["off"] = np.load(TMP / "fa23_cache_off.npy")
+    CACHE["idx"] = {i: k for k, i in enumerate(json.load(open(TMP / "fa23_cache_ids.json")))}
+
+
 def launch(world, job, tag):
-    """Fork one process per GPU (works in Kaggle scripts and notebooks, no __file__ needed)."""
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    with socket.socket() as s:
-        s.bind(("", 0)); os.environ["MASTER_PORT"] = str(s.getsockname()[1])
-    result_path = OUT / f".result_{tag}.json"
+    """Run worker() on `world` GPUs with torchrun (a clean process tree; forking the notebook kernel deadlocks)."""
     t0 = time.time()
-    mp.start_processes(worker, args=(world, job, str(result_path)), nprocs=world, start_method="fork", join=True)
-    res = json.load(open(result_path)); result_path.unlink()
+    ensure_cache([i for i, _ in job["train_items"]] + ([i for i, _ in job["test_items"]] if job["evaluate"] else []),
+                 Path(job["images"]))
+    dump_cache()
+    job_path, result_path = TMP / f"fa23_job_{tag}.json", TMP / f"fa23_result_{tag}.json"
+    json.dump(job, open(job_path, "w"))
+    result_path.unlink(missing_ok=True)
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={world}",
+           script_path(), "--ddp-worker", str(job_path), str(result_path)]
+    env = dict(os.environ, PYTHONUNBUFFERED="1", OMP_NUM_THREADS="2")
+    log(f"launching {world} DDP process(es): torchrun --nproc_per_node={world}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    for line in proc.stdout:                       # relay worker output into the Kaggle log
+        print(line, end="", flush=True)
+    if proc.wait() != 0 or not result_path.exists():
+        raise RuntimeError(f"DDP workers failed (exit code {proc.returncode})")
+    res = json.load(open(result_path))
     res["wall_seconds"] = time.time() - t0
     return res
 
@@ -209,7 +293,7 @@ def launch(world, job, tag):
 def main():
     t_start = time.time()
     gpu_lines = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip().splitlines()
-    n_gpu = len(gpu_lines)          # counted without initialising CUDA in the parent (required before fork)
+    n_gpu = len(gpu_lines)
     log(f"GPU count: {n_gpu}")
     for l in gpu_lines: log("  ", l)
     log(f"CPU count: {os.cpu_count()}  torch {torch.__version__}  torchvision {torchvision.__version__}  mode={RUN_MODE}")
@@ -294,4 +378,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--ddp-worker" in sys.argv:                 # started by torchrun, one process per GPU
+        a = sys.argv[sys.argv.index("--ddp-worker") + 1:]
+        load_cache()
+        worker(json.load(open(a[0])), a[1])
+    else:
+        main()
