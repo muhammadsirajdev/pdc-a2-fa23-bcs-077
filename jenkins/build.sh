@@ -69,12 +69,15 @@ while :; do
   ST=$(kaggle kernels status "$KERNEL" 2>&1 | tail -1 || true)
   echo "  $(date +%T) [$(( ($(date +%s) - START) / 60 )) min] $ST"
   case "${ST,,}" in
-    *queued*) SEEN_ACTIVE=1
+    *"cannot access"*|*"not found"*|*"permission"*|*"404"*)       # notebook missing or API error
+      MISSING=$(( ${MISSING:-0} + 1 ))
+      [ "$MISSING" -lt 6 ] || { echo "Kaggle notebook $KERNEL is not accessible (deleted?) -- failing the build"; exit 1; } ;;
+    *queued*) SEEN_ACTIVE=1; MISSING=0
       [ $(( $(date +%s) - START )) -lt $(( KAGGLE_QUEUE_MAX_MIN * 60 )) ] || \
         { echo "Kaggle did not start the run within ${KAGGLE_QUEUE_MAX_MIN} min (no free GPU in Kaggle's queue)."
           echo "No new model was produced, so the running model stays: nothing is deployed."
           echo "model rejected"; exit 0; } ;;
-    *running*) SEEN_ACTIVE=1
+    *running*) SEEN_ACTIVE=1; MISSING=0
       if [ -z "$RUN_START" ]; then
         RUN_START=$(date +%s); DEADLINE=$(( RUN_START + KAGGLE_TIMEOUT_MIN * 60 ))
         echo "  Kaggle run started after $(( (RUN_START - START) / 60 )) min in the queue; ${KAGGLE_TIMEOUT_MIN}-min timeout starts now"
